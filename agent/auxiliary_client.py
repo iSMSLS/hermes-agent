@@ -3889,6 +3889,62 @@ def resolve_provider_client(
         return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
                 else (client, final_model))
 
+    # ── MiniMax OAuth (Anthropic-compatible endpoint + refreshable bearer) ──
+    if provider == "minimax-oauth":
+        try:
+            from hermes_cli.auth import resolve_minimax_oauth_runtime_credentials
+            from agent.anthropic_adapter import build_anthropic_client
+        except ImportError as exc:
+            logger.warning(
+                "resolve_provider_client: minimax-oauth requested but runtime "
+                "support is unavailable: %s", exc,
+            )
+            return None, None
+        try:
+            creds = resolve_minimax_oauth_runtime_credentials(as_token_provider=True)
+        except Exception as exc:
+            logger.warning(
+                "resolve_provider_client: minimax-oauth requested but OAuth "
+                "credentials are unavailable: %s", exc,
+            )
+            return None, None
+        base_url = str(creds.get("base_url", "") or "").rstrip("/")
+        api_key = creds.get("api_key")
+        if not base_url or not callable(api_key):
+            logger.warning(
+                "resolve_provider_client: minimax-oauth returned incomplete "
+                "runtime credentials"
+            )
+            return None, None
+        final_model = (
+            _normalize_resolved_model(
+                model
+                or (main_runtime.get("model") if main_runtime else None)
+                or _read_main_model()
+                or "MiniMax-M3",
+                provider,
+            )
+            or "MiniMax-M3"
+        )
+        try:
+            real_client = build_anthropic_client(api_key, base_url)
+        except Exception as exc:
+            logger.warning(
+                "resolve_provider_client: cannot create MiniMax OAuth "
+                "Anthropic client: %s", exc,
+            )
+            return None, None
+        logger.debug("resolve_provider_client: minimax-oauth (%s)", final_model)
+        wrapper = AnthropicAuxiliaryClient(
+            real_client,
+            final_model,
+            "minimax-oauth-token-provider",
+            base_url,
+            is_oauth=False,
+        )
+        return (_to_async_client(wrapper, final_model, is_vision=is_vision) if async_mode
+                else (wrapper, final_model))
+
     # ── API-key providers from PROVIDER_REGISTRY ─────────────────────
     try:
         from hermes_cli.auth import (

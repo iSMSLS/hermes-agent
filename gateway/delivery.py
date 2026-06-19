@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Any
 
 from hermes_cli.config import get_hermes_home
+from gateway.output_guard import repetitive_degeneration_reason, replacement_notice
 
 logger = logging.getLogger(__name__)
 
@@ -316,6 +317,17 @@ class DeliveryRouter:
         if not target.chat_id:
             raise ValueError(f"No chat ID for {target.platform.value} delivery")
         
+        # Guard: suppress provider/model degeneration before platform delivery.
+        _degenerate_reason = repetitive_degeneration_reason(content)
+        if _degenerate_reason:
+            logger.warning(
+                "Cron/platform delivery suppressed degenerate repetitive output to %s:%s: %s",
+                target.platform.value,
+                target.chat_id,
+                _degenerate_reason,
+            )
+            content = replacement_notice(_degenerate_reason)
+
         # Guard: truncate oversized cron output to stay within platform limits
         if len(content) > MAX_PLATFORM_OUTPUT:
             job_id = (metadata or {}).get("job_id", "unknown")

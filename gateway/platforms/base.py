@@ -20,6 +20,7 @@ import uuid
 from abc import ABC, abstractmethod
 from urllib.parse import urlsplit
 
+from gateway.output_guard import repetitive_degeneration_reason, replacement_notice
 from utils import normalize_proxy_url
 
 logger = logging.getLogger(__name__)
@@ -4243,6 +4244,16 @@ class BasePlatformAdapter(ABC):
                 # with an unknown extension is intentionally left in the body for
                 # extract_local_files below to pick up rather than silently dropped (#34517).
                 text_content = _strip_media_directives(text_content).strip()
+                if text_content:
+                    _degenerate_reason = repetitive_degeneration_reason(text_content)
+                    if _degenerate_reason:
+                        logger.warning(
+                            "[%s] Suppressing degenerate repetitive response to %s: %s",
+                            self.name,
+                            event.source.chat_id,
+                            _degenerate_reason,
+                        )
+                        text_content = replacement_notice(_degenerate_reason)
                 if images:
                     logger.info("[%s] extract_images found %d image(s) in response (%d chars)", self.name, len(images), len(response))
 

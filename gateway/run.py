@@ -340,12 +340,33 @@ def _looks_like_gateway_provider_error(text: str) -> bool:
     return bool(_GATEWAY_PROVIDER_ERROR_SHAPE_RE.search(body))
 
 
+_CONTEXT_COMPACTION_FINAL_LEAK_PREFIXES = (
+    "[CONTEXT COMPACTION",
+    "[CONTEXT SUMMARY]",
+)
+
+_CONTEXT_COMPACTION_LEAK_REPLY = (
+    "⚠️ I hit an internal context summary handoff and suppressed it instead "
+    "of sending it as the answer. Please send your last instruction again; "
+    "I'll continue from the current profile memory and live state."
+)
+
+
+def _looks_like_context_compaction_final_leak(text: str) -> bool:
+    """Return True when an internal compaction handoff escaped as final text."""
+    if not text:
+        return False
+    stripped = str(text).lstrip()
+    return any(stripped.startswith(prefix) for prefix in _CONTEXT_COMPACTION_FINAL_LEAK_PREFIXES)
+
+
 def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
     """Sanitize final gateway replies before sending them to high-noise chats.
 
     Telegram is Bob's mobile inbox, so it should receive concise, safe provider
-    failure categories instead of raw HTTP bodies, request IDs, or policy text.
-    Other platforms keep the existing behaviour for now.
+    failure categories instead of raw HTTP bodies, request IDs, policy text, or
+    internal context-compaction handoff blocks. Other platforms keep the
+    existing behaviour for now.
     """
     if not text:
         return text
@@ -353,6 +374,8 @@ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
         return text
 
     redacted = _redact_gateway_user_facing_secrets(str(text))
+    if _looks_like_context_compaction_final_leak(redacted):
+        return _CONTEXT_COMPACTION_LEAK_REPLY
     if _looks_like_gateway_provider_error(redacted):
         return _gateway_provider_error_reply(redacted)
     return redacted
@@ -9027,7 +9050,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 response = _normalize_empty_agent_response(
                     agent_result, response, history_len=len(history),
                 )
+                _compaction_final_leak = _looks_like_context_compaction_final_leak(response)
                 response = _sanitize_gateway_final_response(source.platform, response)
+            else:
+                _compaction_final_leak = False
 
             # Ordering contract: the agent thread already updated the contextvar
             # in conversation_compression.py; propagate to SessionEntry + _save().
@@ -9222,6 +9248,39 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     "\n\n🔄 Session auto-reset — the conversation exceeded the "
                     "maximum context size and could not be compressed further. "
                     "Your next message will start a fresh session."
+                )
+
+            # If the model regurgitates an internal context-compaction handoff as
+            # its final answer, the current transcript is poisoned: leaving the
+            # same session mapped means every follow-up can feed the leaked block
+            # back to the model and produce the same reply again.  Suppress the
+            # user-facing leak above, then reset the session lane so the next
+            # message starts from profile memory/live state instead of the bad
+            # compressed child.  The old SQLite transcript remains inspectable.
+            if (
+                _compaction_final_leak
+                and not agent_result.get("compression_exhausted")
+                and session_entry
+                and session_key
+            ):
+                logger.warning(
+                    "Auto-resetting session %s after context-compaction final leak.",
+                    session_entry.session_id,
+                )
+                new_entry = self.session_store.reset_session(session_key)
+                self._evict_cached_agent(session_key)
+                self._session_model_overrides.pop(session_key, None)
+                self._set_session_reasoning_override(session_key, None)
+                if hasattr(self, "_pending_model_notes"):
+                    self._pending_model_notes.pop(session_key, None)
+                if new_entry is not None:
+                    session_entry = new_entry
+                    self._sync_telegram_topic_binding(
+                        source, session_entry, reason="compaction-final-leak-reset",
+                    )
+                response = (response or "") + (
+                    "\n\n🔄 Session auto-reset — your next message will start a "
+                    "fresh session so the internal handoff cannot repeat."
                 )
 
             ts = datetime.now().isoformat()

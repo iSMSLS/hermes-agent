@@ -76,6 +76,28 @@ def test_telegram_final_response_redacts_auth_secrets():
     assert "sk-live" not in sanitized
 
 
+def test_telegram_final_response_blocks_context_compaction_handoff():
+    """A model must never leak the internal compaction handoff as the final reply."""
+    raw = (
+        "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted "
+        "into the summary below.\n\n## Historical Task Snapshot\nold work..."
+    )
+
+    sanitized = _sanitize_gateway_final_response(Platform.TELEGRAM, raw)
+
+    assert "CONTEXT COMPACTION" not in sanitized
+    assert "Historical Task Snapshot" not in sanitized
+    assert "internal context summary" in sanitized.lower()
+    assert "send your last instruction again" in sanitized.lower()
+
+
+def test_non_telegram_final_response_keeps_context_compaction_handoff_for_debugging():
+    """Only mobile chat delivery gets the leak guard; debug surfaces stay raw."""
+    raw = "[CONTEXT COMPACTION — REFERENCE ONLY] diagnostic summary"
+
+    assert _sanitize_gateway_final_response(Platform.DISCORD, raw) == raw
+
+
 def test_telegram_final_response_keeps_normal_answers():
     """Normal assistant content should not be rewritten."""
     answer = "Here is the clean summary you asked for."
